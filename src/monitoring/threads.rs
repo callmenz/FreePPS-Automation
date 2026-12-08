@@ -2,6 +2,8 @@ pub mod disable_file;
 pub mod free_file;
 pub mod pd_adapter_verified;
 pub mod pd_verified;
+#[cfg(unix)]
+pub mod watch_common;
 
 pub use disable_file::spawn_disable_file_monitor;
 pub use free_file::spawn_free_file_monitor;

@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::common::FreePPSError;
 #[cfg(unix)]
 use crate::common::constants::BATTERY_STATUS_PATH;
@@ -5,20 +6,28 @@ use crate::common::constants::BATTERY_STATUS_PATH;
 use crate::common::constants::MODULE_PROP;
 #[cfg(unix)]
 use crate::common::constants::PD_ADAPTER_VERIFIED_PATH;
-use crate::common::constants::{DISABLE_FILE, FREE_FILE, PD_VERIFIED_PATH};
+use crate::common::constants::{FREE_FILE, PD_VERIFIED_PATH};
 use crate::monitoring::FileMonitor;
 #[cfg(unix)]
 use crate::pd::PdAdapterVerifier;
 use crate::pd::PdVerifier;
 use anyhow::Result;
 use log::{info, warn};
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// module.prop 临时文件序号：并发写时使用不同临时文件，避免互相截断
+#[cfg(unix)]
+static PROP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 模块状态管理器
 pub struct ModuleManager {
-    // 缓存最后一次处理的状态
+    // 缓存最后一次成功处理的状态
     last_state: Mutex<String>,
 }
 
@@ -33,27 +42,33 @@ impl ModuleManager {
     pub fn initialize_module(&self) -> Result<()> {
         info!("开始模块初始化...");
 
-        // 确保free文件存在
-        if !Path::new(FREE_FILE).exists() {
-            info!("free文件不存在，创建并设置为1");
-            FileMonitor::write_file_content(FREE_FILE, "1")?;
-        }
+        // free 文件由模块脚本（store/control）统一初始化；native 不在缺失时创建，
+        // 缺失/读取失败一律按暂停处理，等待脚本创建后由 inotify 唤醒。
+        let free_content = match FileMonitor::read_file_content(FREE_FILE) {
+            Ok(content) => content,
+            Err(e) => {
+                warn!("读取free文件失败({})，按暂停处理", e);
+                "0".to_string()
+            }
+        };
 
-        // 确保disable文件不存在（模块启用状态）
-        if Path::new(DISABLE_FILE).exists() {
-            info!("检测到disable文件，删除以启用模块");
-            fs::remove_file(DISABLE_FILE).map_err(FreePPSError::FileOperation)?;
+        // 管理器禁用状态由用户/管理器维护，进程不删除 disable/remove，也不改写 free。
+        // 若用户选择暂停（free=0），仍做一次只读安全恢复，避免遗留节点=1。
+        if crate::common::utils::module_disabled() {
+            info!("检测到disable/remove标记，模块处于禁用状态，跳过PD初始化");
+            #[cfg(unix)]
+            if free_content == "0" {
+                self.restore_pd_when_idle();
+            }
+            return Ok(());
         }
 
         // 读取当前free文件状态并主动更新描述
-        let free_content = FileMonitor::read_file_content(FREE_FILE)?;
         info!("当前free文件内容: {}", free_content);
 
         if free_content == "1" {
             info!("模块启用 - 锁定PPS支持模式");
-            #[cfg(unix)]
-            self.update_module_description(true)?;
-
+            // 节点写优先；module.prop 描述更新失败不阻断初始化
             if Path::new(PD_VERIFIED_PATH).exists() {
                 info!("初始化：设置qcom节点为1");
                 match PdVerifier::new() {
@@ -80,22 +95,40 @@ impl ModuleManager {
                     }
                 }
             }
+
+            #[cfg(unix)]
+            if let Err(e) = self.update_module_description(true) {
+                warn!("更新module.prop描述失败（继续初始化）: {}", e);
+            }
         } else {
             info!("模块已暂停（free=0）");
             #[cfg(unix)]
-            self.update_module_description(false)?;
-            #[cfg(unix)]
             self.restore_pd_when_idle();
+            #[cfg(unix)]
+            if let Err(e) = self.update_module_description(false) {
+                warn!("更新module.prop描述失败（继续初始化）: {}", e);
+            }
         }
 
         info!("模块初始化完成");
         Ok(())
     }
 
-    /// 更新module.prop描述
+    /// 更新module.prop描述（best-effort：失败只返回错误，由调用方记录并继续）
     #[cfg(unix)]
     pub fn update_module_description(&self, enabled: bool) -> Result<()> {
+        // module.prop 缺失时不要读成空内容再写回空文件
+        if !Path::new(MODULE_PROP).exists() {
+            warn!("module.prop不存在，跳过描述更新: {}", MODULE_PROP);
+            return Ok(());
+        }
+
         let prop_content = FileMonitor::read_file_content(MODULE_PROP)?;
+        // 空内容/读取到空文件时不要写回空 module.prop（避免把模块信息清空）
+        if prop_content.is_empty() {
+            warn!("module.prop内容为空，跳过描述更新: {}", MODULE_PROP);
+            return Ok(());
+        }
 
         let status_prefix = if !enabled {
             "[⏸️PPS已暂停💤] "
@@ -128,10 +161,14 @@ impl ModuleManager {
             .collect::<Vec<_>>()
             .join("\n");
 
-        // 原子写入：先写临时文件再 rename 覆盖，避免直接写 module.prop 导致内容丢失
-        let temp_path = format!("{}.tmp", MODULE_PROP);
+        // 原子写入：临时文件名带 pid+序号，free/disable 线程并发写时互不覆盖
+        let seq = PROP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = format!("{}.tmp.{}.{}", MODULE_PROP, std::process::id(), seq);
         FileMonitor::write_file_content(&temp_path, &updated_content)?;
-        fs::rename(&temp_path, MODULE_PROP).map_err(FreePPSError::FileOperation)?;
+        if let Err(e) = fs::rename(&temp_path, MODULE_PROP) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(FreePPSError::FileOperation(e).into());
+        }
         info!(
             "更新module.prop描述，添加状态前缀: {}",
             status_prefix.trim()
@@ -183,24 +220,33 @@ impl ModuleManager {
     /// 处理free文件变化
     #[cfg(unix)]
     pub fn handle_free_file_change(&self, content: &str) -> Result<()> {
+        // 禁用/移除期间不响应 free 变化；重新启用时按 free 的当前值恢复
+        if crate::common::utils::module_disabled() {
+            info!("模块已禁用或标记移除，忽略free文件变化");
+            return Ok(());
+        }
+        if content != "0" && content != "1" {
+            warn!("free文件内容非法({:?})，忽略本次变化", content);
+            return Ok(());
+        }
+
         let current_state = content.to_string();
 
         // 获取上次状态并检查是否相同
         {
-            let mut last_state = self.last_state.lock().unwrap();
+            let last_state = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
             if *last_state == current_state {
                 // 状态未变化，跳过处理
                 return Ok(());
             }
-            // 更新状态缓存
-            *last_state = current_state;
         }
+        // 注意：这里不提前写入 last_state。只有本次处理成功后才更新，
+        // 避免 module.prop 写失败后，后续相同内容的事件被“状态未变化”跳过。
 
         info!("free文件内容: {}", content);
 
         if content == "1" {
             info!("free文件为1，启用锁定PPS支持模式");
-            self.update_module_description(true)?;
 
             // free=1 时设置pd_verifed=1（与initialize_module一致），解锁高功率PPS；
             // 否则free置1后pd保持旧值，下次插电可能无法解锁
@@ -227,28 +273,86 @@ impl ModuleManager {
                     }
                 }
             }
-        } else if content == "0" {
+
+            // 节点写优先；描述更新失败不阻断 PD 恢复
+            let desc_ok = match self.update_module_description(true) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("更新module.prop描述失败（不阻断节点写入）: {}", e);
+                    false
+                }
+            };
+            self.finish_state_update(&current_state, desc_ok);
+        } else {
             info!("free文件为0，暂停模块");
-            self.update_module_description(false)?;
             // free=0 时：未插电还原pd为0，已插电不动pd（交由内核/MIPPS自然握手）
             self.restore_pd_when_idle();
+
+            let desc_ok = match self.update_module_description(false) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("更新module.prop描述失败（不阻断暂停恢复）: {}", e);
+                    false
+                }
+            };
+            self.finish_state_update(&current_state, desc_ok);
         }
         Ok(())
     }
 
-    /// 处理disable文件变化
+    /// 记录最后一次成功处理的状态。
+    ///
+    /// - 描述更新失败或处理期间 free 又发生变化时清空缓存，便于下次事件重试；
+    /// - 不在持锁期间做 IO。
     #[cfg(unix)]
-    pub fn handle_disable_file_change(&self, exists: bool) -> Result<()> {
-        if exists {
-            info!("检测到disable文件创建");
-            // disable文件出现，设置free为0
-            FileMonitor::write_file_content(FREE_FILE, "0")?;
-            info!("已处理disable文件创建事件");
+    fn finish_state_update(&self, current_state: &str, desc_ok: bool) {
+        let still_current = FileMonitor::read_file_content(FREE_FILE)
+            .map(|content| content == current_state)
+            .unwrap_or(false);
+
+        let mut last_state = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
+        if desc_ok && still_current {
+            *last_state = current_state.to_string();
         } else {
-            info!("检测到disable文件删除");
-            // disable文件消失，设置free为1
-            FileMonitor::write_file_content(FREE_FILE, "1")?;
-            info!("已处理disable文件删除事件");
+            last_state.clear();
+        }
+    }
+
+    /// 处理disable文件变化：只切换运行开关，不改写 free（保留用户选择）
+    #[cfg(unix)]
+    pub fn handle_disable_file_change(
+        &self,
+        exists: bool,
+        free_enabled: &AtomicBool,
+    ) -> Result<()> {
+        if exists {
+            info!("检测到disable/remove标记，暂停PPS写入");
+            free_enabled.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let content = match FileMonitor::read_file_content(FREE_FILE) {
+            Ok(content) => content,
+            Err(e) => {
+                warn!("重新启用时读取free文件失败({})，按暂停处理", e);
+                "0".to_string()
+            }
+        };
+        if content != "0" && content != "1" {
+            warn!("重新启用时free内容非法({:?})，按暂停处理", content);
+        }
+        let effective = if content == "1" { "1" } else { "0" };
+        let enabled = effective == "1" && !crate::common::utils::module_disabled();
+        free_enabled.store(enabled, Ordering::SeqCst);
+        info!("模块重新启用，按free={}恢复运行状态", effective);
+
+        // 禁用期间可能被外部重置过节点；强制按 free 当前值重新应用一次。
+        self.last_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Err(e) = self.handle_free_file_change(effective) {
+            warn!("重新启用后恢复状态失败: {}", e);
         }
         Ok(())
     }

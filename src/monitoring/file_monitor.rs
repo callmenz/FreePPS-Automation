@@ -1,7 +1,6 @@
 use crate::common::FreePPSError;
 use anyhow::Result;
 use std::fs;
-use std::path::Path;
 
 #[cfg(unix)]
 use libc::c_int;
@@ -23,17 +22,18 @@ impl FileMonitor {
     pub fn new() -> Result<Self> {
         // 外部函数声明（仅Unix）
         unsafe extern "C" {
-            fn inotify_init() -> c_int;
+            fn inotify_init1(flags: c_int) -> c_int;
             fn epoll_create1(flags: c_int) -> c_int;
         }
 
-        let inotify_fd = unsafe { inotify_init() };
+        // 所有 fd 都带 CLOEXEC，避免后续 exec（如 am broadcast）继承监听 fd
+        let inotify_fd = unsafe { inotify_init1(libc::IN_CLOEXEC) };
         if inotify_fd == -1 {
             return Err(FreePPSError::InotifyError("无法初始化inotify".to_string()).into());
         }
 
         // 创建epoll实例
-        let epoll_fd = unsafe { epoll_create1(0) };
+        let epoll_fd = unsafe { epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll_fd == -1 {
             unsafe {
                 libc::close(inotify_fd);
@@ -47,12 +47,11 @@ impl FileMonitor {
         })
     }
 
-    /// 读取文件内容
+    /// 读取文件内容。
+    ///
+    /// 文件不存在/读取失败返回错误（不再返回空字符串），调用方需显式处理缺失场景，
+    /// 避免把“文件不存在”误当成空内容再写回。
     pub fn read_file_content(path: &str) -> Result<String> {
-        if !Path::new(path).exists() {
-            return Ok(String::new());
-        }
-
         let content = fs::read_to_string(path)
             .map_err(FreePPSError::FileOperation)?
             .trim()
@@ -108,8 +107,9 @@ impl FileMonitor {
         Ok(())
     }
 
-    /// 将任意 fd 从 epoll 中移除（free=0 暂停时移除 uevent socket，避免无关唤醒）
+    /// 将任意 fd 从 epoll 中移除（保留给需要临时退订的调用方）
     #[cfg(unix)]
+    #[allow(dead_code)]
     pub fn remove_fd_from_epoll(&self, fd: c_int) -> Result<()> {
         unsafe extern "C" {
             fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut libc::epoll_event)
@@ -124,6 +124,42 @@ impl FileMonitor {
         }
 
         Ok(())
+    }
+
+    /// 解析一批 inotify 事件（mask + 文件名）。
+    /// 文件名来自父目录监听；直接监听文件时为空字符串。
+    #[cfg(unix)]
+    pub fn parse_inotify_events(buffer: &[u8], bytes_read: usize) -> Vec<(u32, String)> {
+        let event_size = std::mem::size_of::<libc::inotify_event>();
+        let mut parsed = Vec::new();
+        let mut offset = 0usize;
+        // 防御异常返回值：绝不能越过缓冲区末尾读取
+        let bytes_read = bytes_read.min(buffer.len());
+
+        while offset + event_size <= bytes_read {
+            // inotify_event 可能未对齐，必须用 read_unaligned 避免 UB
+            let event = unsafe {
+                std::ptr::read_unaligned(buffer.as_ptr().add(offset) as *const libc::inotify_event)
+            };
+            let remaining = bytes_read - offset - event_size;
+            let name_len = (event.len as usize).min(remaining);
+            let name = if name_len > 0 {
+                let name_bytes = unsafe {
+                    std::slice::from_raw_parts(buffer.as_ptr().add(offset + event_size), name_len)
+                };
+                let end = name_bytes
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(name_len);
+                String::from_utf8_lossy(&name_bytes[..end]).into_owned()
+            } else {
+                String::new()
+            };
+            parsed.push((event.mask, name));
+            offset += event_size + event.len as usize;
+        }
+
+        parsed
     }
 
     /// 将 inotify_fd 添加到 epoll（只应在初始化时调用一次）
@@ -168,7 +204,7 @@ impl FileMonitor {
             // 创建netlink socket用于监听uevent
             let sock = libc::socket(
                 libc::PF_NETLINK,
-                libc::SOCK_DGRAM,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
                 libc::NETLINK_KOBJECT_UEVENT,
             );
 

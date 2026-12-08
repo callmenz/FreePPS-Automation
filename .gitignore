@@ -2,3 +2,6 @@
 .cargo
 /output
 /log
+__pycache__/
+*.pyc
+.zcode/

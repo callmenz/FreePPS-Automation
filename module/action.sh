@@ -1,21 +1,28 @@
 #!/system/bin/sh
 
 MODDIR=${0%/*}
-FREE_FILE="$MODDIR/free"
+. "$MODDIR/store.sh"
+init_store
 
-if [ -f "$FREE_FILE" ]; then
-    FREE_VALUE=$(cat "$FREE_FILE" | tr -d '[:space:]')
-else
-    FREE_VALUE="0"
+if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+    echo "模块已被管理器禁用/移除"
+    exit 0
 fi
 
-if [ "$FREE_VALUE" = "0" ]; then
-    printf "1" > "$FREE_FILE"
-    echo "✅锁定PPS支持⚡"
-else
-    printf "0" > "$FREE_FILE"
-    echo "⏸️PPS已暂停💤"
-fi
-
-sleep 0.3
-sleep 0.27
+# KSU 动作按钮属于用户手动操作，传 manual 以写入手动保护时间戳
+receipt=$(sh "$MODDIR/control.sh" action TOGGLE manual)
+case "$receipt" in
+    "OK|TOGGLE|1|"*)
+        echo "✅锁定PPS支持⚡"
+        ;;
+    "OK|TOGGLE|0|"*)
+        echo "⏸️PPS已暂停💤"
+        ;;
+    "ERR|disabled")
+        echo "模块已被管理器禁用/移除"
+        ;;
+    *)
+        echo "$receipt"
+        exit 1
+        ;;
+esac

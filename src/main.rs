@@ -4,11 +4,11 @@ mod pd;
 mod platform;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use common::constants::{FREE_FILE, PD_ADAPTER_VERIFIED_PATH, PD_VERIFIED_PATH};
+use common::constants::{DATA_BASE_PATH, FREE_FILE, PD_ADAPTER_VERIFIED_PATH, PD_VERIFIED_PATH};
 use common::utils;
 use log::{error, info};
 use monitoring::{
@@ -16,37 +16,57 @@ use monitoring::{
     spawn_pd_adapter_verified_monitor, spawn_pd_verified_monitor,
 };
 use pd::{PdAdapterVerifier, PdVerifier};
-use platform::install_signal_handlers;
+use platform::{install_signal_handlers, wait_for_termination, wake_blocked_threads};
 
 fn main() {
-    // 初始化 Android Logger
+    // 调试包（存在 debug 文件）才输出 Debug 级别，正式运行保持 Info
+    let debug_enabled = std::path::Path::new("/data/adb/modules/FreePPS/debug").exists();
+    let log_level = if debug_enabled {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    };
     android_logger::init_once(
         android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Debug)
+            .with_max_level(log_level)
             .with_tag("FreePPS"),
     );
 
     let main_thread_name = utils::get_current_thread_name();
     info!("[{}] 启动FreePPS", main_thread_name);
 
+    // 配置/状态目录在模块目录之外，先确保存在；创建失败属于致命错误，避免半配置运行
+    if let Err(e) = std::fs::create_dir_all(DATA_BASE_PATH) {
+        error!("创建数据目录失败({}): {}", DATA_BASE_PATH, e);
+        std::process::exit(1);
+    }
+
     // 创建管理器实例
     let module_manager = Arc::new(ModuleManager::new().expect("创建模块管理器失败"));
 
-    // 初始化阶段：确保基础文件存在并设置初始状态
+    // 初始化阶段：确保基础文件存在并设置初始状态。
+    // 关键初始化失败直接退出，避免监听线程在未知状态下运行。
     if let Err(e) = module_manager.initialize_module() {
-        error!("模块初始化失败: {}", e);
+        error!("模块初始化失败，退出: {}", e);
+        std::process::exit(1);
     }
 
     // 创建运行标志
     let running = Arc::new(AtomicBool::new(true));
-    install_signal_handlers(&running);
+    let wake_fd = install_signal_handlers(&running);
+    if wake_fd < 0 {
+        log::warn!("退出唤醒管道不可用，监控线程将使用1秒超时轮询 running 标志");
+    }
 
     let pd_verifier = Arc::new(PdVerifier::new().expect("创建PD验证器失败"));
     let pd_adapter_verifier = Arc::new(PdAdapterVerifier::new().expect("创建PD适配器验证器失败"));
 
+    let free_content = monitoring::FileMonitor::read_file_content(FREE_FILE).unwrap_or_else(|e| {
+        log::warn!("读取free文件失败({})，按暂停处理", e);
+        String::new()
+    });
     let free_enabled = Arc::new(AtomicBool::new(
-        monitoring::FileMonitor::read_file_content(FREE_FILE).unwrap_or_else(|_| "0".to_string())
-            == "1",
+        !utils::module_disabled() && free_content == "1",
     ));
 
     let mut thread_handles: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -62,6 +82,7 @@ fn main() {
     thread_handles.push(spawn_disable_file_monitor(
         Arc::clone(&running),
         Arc::clone(&module_manager),
+        Arc::clone(&free_enabled),
     ));
 
     // 初始化时按节点存在性一次性创建 qcom/mtk 线程（不做后续轮询判断/重启）
@@ -94,15 +115,21 @@ fn main() {
     }
 
     info!(
-        "[{}] 监控线程已按需启动（仅初始化判断一次），主线程park等待...",
+        "[{}] 监控线程已按需启动（仅初始化判断一次），主线程阻塞等待退出信号...",
         main_thread_name
     );
-    while running.load(std::sync::atomic::Ordering::Relaxed) {
-        thread::park_timeout(Duration::from_secs(1));
+    if wake_fd >= 0 {
+        wait_for_termination(wake_fd);
+    } else {
+        while running.load(Ordering::SeqCst) {
+            thread::park_timeout(Duration::from_secs(1));
+        }
     }
 
     info!("检测到退出信号，开始停止所有监控线程...");
-    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    running.store(false, Ordering::SeqCst);
+    // 唤醒仍阻塞在 epoll_wait 的监控线程
+    wake_blocked_threads();
 
     for handle in thread_handles {
         if let Err(e) = handle.join() {

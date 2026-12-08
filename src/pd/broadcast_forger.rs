@@ -7,6 +7,7 @@ use log::{debug, info, warn};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -37,8 +38,52 @@ const FULL_POWER_DISPLAY_W: u32 = 100;
 // 弱充电头判定阈值：Vbus 电压低于此值视为弱充（<45W）不伪造
 const MIN_HIGH_POWER_VOLTAGE_UV: u64 = 12_000_000;
 
-// 会话轮询间隔：兼顾充电会话开始（含重启）的检测延迟与 CPU 占用
-const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// 充电会话变化的唤醒信号。
+///
+/// forger 线程无会话时阻塞在 condvar 上，不再每 100ms 轮询；
+/// qcom 线程在会话开始/结束时 notify。
+pub struct SessionSignal {
+    epoch: Mutex<u64>,
+    condvar: Condvar,
+}
+
+impl SessionSignal {
+    pub fn new() -> Self {
+        Self {
+            epoch: Mutex::new(0),
+            condvar: Condvar::new(),
+        }
+    }
+
+    pub fn notify(&self) {
+        let mut epoch = self.epoch.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    pub fn snapshot(&self) -> u64 {
+        *self.epoch.lock().unwrap()
+    }
+
+    /// 等待 epoch 变化；超时返回，用于周期性检查退出标志。
+    pub fn wait_for_change(&self, seen: u64, timeout: Duration) -> u64 {
+        let mut epoch = self.epoch.lock().unwrap();
+        while *epoch == seen {
+            let (guard, timed_out) = self.condvar.wait_timeout(epoch, timeout).unwrap();
+            epoch = guard;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+        *epoch
+    }
+}
+
+impl Default for SessionSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// 金标动画广播伪造器
 ///
@@ -196,13 +241,17 @@ impl BroadcastForger {
     /// 3. QUICK=4：chargeDeviceType 1→4 触发刷新，receivedDecimal=true 直接显示 100W MAX
     ///
     /// 之后补发 QUICK=4 两次，应对内核 quick_charge_type=1 广播竞争（降级后快速恢复）。
-    pub fn send_burst(&self) {
+    pub fn send_burst(&self, running: &AtomicBool) {
         // 等待门控成立（插入后 Vbus 爬升到高功率阈值），超时 2s 放弃
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !self.should_forge() && std::time::Instant::now() < deadline {
+        while !self.should_forge() {
+            // 退出/禁用期间立即中止，避免关机或 disable 后继续发广播
+            if self.aborted(running) || std::time::Instant::now() >= deadline {
+                return;
+            }
             thread::sleep(Duration::from_millis(50));
         }
-        if !self.should_forge() {
+        if self.aborted(running) {
             return;
         }
 
@@ -212,27 +261,32 @@ impl BroadcastForger {
         thread::sleep(Duration::from_millis(100));
 
         // 2) 让 SystemUI 的 receivedDecimal=true（需 chargeSpeed>0 已传播）
-        if !self.should_forge() {
+        if self.aborted(running) || !self.should_forge() {
             return;
         }
         self.send_soc_decimal();
         thread::sleep(Duration::from_millis(100));
 
         // 3) 升级 chargeSpeed=3 → 超级岛直接显示 100W MAX（不再经过"快充中"回退）
-        if !self.should_forge() {
+        if self.aborted(running) || !self.should_forge() {
             return;
         }
         self.send_quick_charge("4", power_max);
 
         // 4-5) 补发 QUICK=4，应对内核 quick_charge_type=1 广播在握手期降级
         thread::sleep(Duration::from_millis(250));
-        if self.should_forge() {
+        if !self.aborted(running) && self.should_forge() {
             self.send_quick_charge("4", power_max);
         }
         thread::sleep(Duration::from_millis(400));
-        if self.should_forge() {
+        if !self.aborted(running) && self.should_forge() {
             self.send_quick_charge("4", power_max);
         }
+    }
+
+    /// 是否已收到退出信号或被管理器禁用。
+    fn aborted(&self, running: &AtomicBool) -> bool {
+        !running.load(Ordering::SeqCst) || utils::module_disabled()
     }
 }
 
@@ -246,6 +300,7 @@ pub fn spawn_broadcast_forger_worker(
     running: Arc<AtomicBool>,
     session_gen: Arc<AtomicU32>,
     session_active: Arc<AtomicBool>,
+    session_signal: Arc<SessionSignal>,
     forger: Arc<BroadcastForger>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
@@ -255,25 +310,25 @@ pub fn spawn_broadcast_forger_worker(
             info!("[{}] 启动金标动画广播伪造线程...", thread_name);
 
             let mut burst_done_for: Option<u32> = None;
+            let mut seen = session_signal.snapshot();
 
-            while running.load(Ordering::Relaxed) {
-                // 会话未激活：等待下一次充电会话（新会话需重新执行首轮发送）
-                if !session_active.load(Ordering::Relaxed) {
+            while running.load(Ordering::SeqCst) {
+                // 会话未激活：等待 qcom 线程通知（或 30s 超时复核退出标志）
+                if !session_active.load(Ordering::SeqCst) {
                     burst_done_for = None;
-                    thread::sleep(SESSION_POLL_INTERVAL);
+                    seen = session_signal.wait_for_change(seen, Duration::from_secs(30));
                     continue;
                 }
 
-                let generation = session_gen.load(Ordering::Relaxed);
+                let generation = session_gen.load(Ordering::SeqCst);
                 if burst_done_for != Some(generation) {
                     // 新会话开始：QUICK=1 → SOC_DECIMAL → QUICK=4 爆发序列
-                    // （让超级岛直接显示 100W MAX，避免多余的"快充中"回退通知）
                     burst_done_for = Some(generation);
-                    forger.send_burst();
+                    forger.send_burst(&running);
                     continue;
                 }
 
-                thread::sleep(SESSION_POLL_INTERVAL);
+                seen = session_signal.wait_for_change(seen, Duration::from_secs(30));
             }
         })
         .expect("创建broadcast-forger线程失败")

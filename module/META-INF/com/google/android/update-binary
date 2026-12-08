@@ -6,8 +6,18 @@
 
 umask 022
 
-# echo before loading util_functions
-ui_print() { echo "$1"; }
+OUTFD=$2
+ZIPFILE=$3
+
+# Magisk 通过 $OUTFD 接收安装输出；KernelSU 等环境没有该 fd 时直接写 stdout。
+ui_print() {
+  if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+    echo "ui_print $1" >&$OUTFD
+    echo "ui_print" >&$OUTFD
+  else
+    echo "$1"
+  fi
+}
 
 require_new_magisk() {
   ui_print "*******************************"
@@ -20,14 +30,24 @@ require_new_magisk() {
 # Load util_functions.sh
 #########################
 
-OUTFD=$2
-ZIPFILE=$3
-
 mount /data 2>/dev/null
 
-[ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk
-. /data/adb/magisk/util_functions.sh
-[ $MAGISK_VER_CODE -lt 20400 ] && require_new_magisk
+MAGISK_UTIL=/data/adb/magisk/util_functions.sh
+if [ ! -f "$MAGISK_UTIL" ]; then
+  ui_print "*******************************"
+  ui_print " 未找到 Magisk 安装环境"
+  ui_print " 缺少: $MAGISK_UTIL"
+  if [ -d /data/adb/ksu ]; then
+    ui_print " 检测到 KernelSU，请直接在 KernelSU 管理器中安装本模块"
+  else
+    ui_print " 请通过 Magisk 应用刷入本模块"
+  fi
+  ui_print "*******************************"
+  exit 1
+fi
+
+. "$MAGISK_UTIL"
+[ "$MAGISK_VER_CODE" -lt 20400 ] && require_new_magisk
 
 install_module
 exit 0
