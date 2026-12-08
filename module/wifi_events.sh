@@ -838,6 +838,28 @@ init_state() {
     log_line "初始化完成（connected=$connected, place=$place）"
 }
 
+# 启动监听后补一次状态核对：WiFi 可能在 init_state 之后、iw event 订阅之前
+# 已经连上，这类连接不会产生可捕获的事件，必须主动比对并补发 CONNECT/ROAM。
+reconcile_wifi_state() {
+    iface=$(get_iface)
+    read_wifi_fields "$(get_wifi_info "$iface")"
+    [ "$wifi_known" = "1" ] || return 0
+
+    prev_ssid=$(read_state "current_ssid")
+    prev_bssid=$(read_state "current_bssid")
+    if [ "$connected" = "1" ] && [ -n "$ssid" ]; then
+        if [ "$ssid" != "$prev_ssid" ] || { [ -n "$bssid" ] && [ "$bssid" != "$prev_bssid" ]; }; then
+            if [ -n "$prev_ssid" ]; then
+                handle_wifi_event "ROAM" ""
+            else
+                handle_wifi_event "CONNECT" ""
+            fi
+        fi
+    elif [ -n "$prev_ssid" ]; then
+        handle_wifi_event "DISCONNECT" ""
+    fi
+}
+
 # ---- 上一实例被 SIGKILL 后的遗留清理 ----
 cleanup_stale_runtime() {
     # 仍指向旧 FIFO 的 iw（主进程已死时会被 init 收养）
@@ -1047,6 +1069,8 @@ run_iw_listener() {
         start_watchdog
 
         exec 3< "$EVENT_FIFO"
+        # 事件订阅建立后补一次状态核对，避免漏掉启动窗口内的连接
+        reconcile_wifi_state
         while IFS= read -r line <&3; do
             [ -f "$DISABLE_FILE" ] && break
             process_event_line "$line"

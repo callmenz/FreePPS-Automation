@@ -150,6 +150,8 @@ FreePPS 模块与 App 共享数据格式（v1）
   - 优先 iw event + iw dev <iface> link；iw 不可用/失败时回退 cmd wifi status。
   - boot 早期 iw 不可执行时按需重新解析；无 iw 期间每 30 秒用 cmd wifi status
     轮询并在连接状态变化时合成 CONNECT/ROAM/DISCONNECT，iw 恢复后自动切回事件监听。
+  - 事件订阅建立后会补一次状态核对，补发启动窗口内错过的
+    CONNECT/ROAM/DISCONNECT。
   - touch wifi_events.disabled：看门狗在数秒内结束 iw，读循环退出后清理
     PID/FIFO/锁；删除该文件后重启模块或等待下一次启动恢复监听。
   - 深度睡眠/Doze 错过的 TIME 任务在当天到达计划时间后补跑一次，
