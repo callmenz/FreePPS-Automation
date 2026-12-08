@@ -12,6 +12,8 @@
 [![QQ群](https://img.shields.io/badge/QQ群-1040448481-12B7F5?logo=qq&logoColor=white)](https://qun.qq.com/)
 [![Telegram群组](https://img.shields.io/badge/Telegram-Group-2AABEE?logo=telegram&logoColor=white)](https://t.me/HyperChargePPS)
 
+> 配套 Android App：[FreePPS-Automation-App](https://github.com/callmenz/FreePPS-Automation-App)
+
 ## ✨ 模块简介
 
 FreePPS 是一个专为米系设备设计的模块，能够**解锁并启用公版 PPS（Programmable Power Supply）快充协议支持**，让你的设备享受更好的兼容性！

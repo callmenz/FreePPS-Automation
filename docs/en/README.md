@@ -11,6 +11,8 @@
 [![Language](https://img.shields.io/badge/language-Rust-orange?logo=rust&logoColor=orange)](https://www.rust-lang.org/)
 [![Telegram](https://img.shields.io/badge/Telegram-Group-2AABEE?logo=telegram&logoColor=white)](https://t.me/HyperChargePPS)
 
+> Companion Android app: [FreePPS-Automation-App](https://github.com/callmenz/FreePPS-Automation-App)
+
 ## ✨ Module Overview
 
 FreePPS is a module specifically designed for Xiaomi/Mi devices that can **unlock and enable public PPS (Programmable Power Supply) fast charging protocol support**, giving your device better compatibility!
