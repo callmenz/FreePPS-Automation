@@ -157,3 +157,5 @@ FreePPS 模块与 App 共享数据格式（v1）
   - 深度睡眠/Doze 错过的 TIME 任务在当天到达计划时间后补跑一次，
     .time_done 记录 id=YYYYMMDD 防止重复；调度每次唤醒按本地时间重算，
     不使用"本地日长=86400"推算绝对时间。
+  - 带地点条件的 TIME 任务在执行前实时读取 `iw dev <iface> link` 并匹配地点，
+    不依赖可能滞后的 runtime_state.current_place。

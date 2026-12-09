@@ -721,9 +721,12 @@ handle_time_tasks() {
         [ "$now_min" -ge "$sched_min" ] || continue
         time_done_for "$id" "$day" && continue
 
-        # 地点条件（可选）
+        # 地点条件（可选）：TIME 任务执行前实时读取当前 WiFi 并匹配地点。
+        # 不依赖 runtime_state，避免 iw event 丢失/沉默时地点判断停留在旧值。
         if [ -n "$place_id" ]; then
-            current_place=$(read_state "current_place")
+            live_place=$(get_iface)
+            read_wifi_fields "$(get_wifi_info "$live_place")"
+            current_place=$(match_place "$ssid" "$bssid")
             [ "$place_id" != "$current_place" ] && continue
         fi
 
