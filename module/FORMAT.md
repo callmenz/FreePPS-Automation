@@ -91,7 +91,10 @@ FreePPS 模块与 App 共享数据格式（v1）
   .time_loop.pid  : 时间调度线程 PID。时间循环在 SIGUSR1 trap 就绪后写入自身 PID；
                     App 写完配置后由 control.sh 校验完整路径、排除
                     wifi_events.pid 的主 PID、确认目标 PPID 等于主 PID 后
-                    才发送 SIGUSR1，让调度立即重算。
+                    发送 SIGUSR1，并在必要时结束 .time_loop.sleep.pid 指向的
+                    当前 sleep 子进程，让调度立即重算。
+  .time_loop.sleep.pid : 时间循环当前 sleep 子进程 PID，仅用于配置更新唤醒，
+                    退出/卸载时清理。
   FreePPS.pid     : native 后端 PID，卸载时用于停止进程。
   wifi_events.pid : 事件监听 PID；PID 会结合 /proc 命令行完整路径校验。
   .time_done      : 当天已执行的 TIME 任务（id=YYYYMMDD），跨深度睡眠/重启去重。

@@ -90,7 +90,8 @@ rm -f "$PID_LIST" 2>/dev/null
 
 # 模块目录内的 PID / 锁 / 运行时文件
 rm -f "$MODDIR/FreePPS.pid" "$MODDIR/wifi_events.pid" "$MODDIR/.time_loop.pid" \
-    "$MODDIR/.wifi_watch.pid" "$MODDIR/.time_loop.ready" "$MODDIR/service.pid" 2>/dev/null
+    "$MODDIR/.time_loop.sleep.pid" "$MODDIR/.wifi_watch.pid" \
+    "$MODDIR/.time_loop.ready" "$MODDIR/service.pid" 2>/dev/null
 rm -rf "$MODDIR/.service.lock" "$MODDIR/.wifi_events.lock" "$MODDIR/.control.lock" 2>/dev/null
 # 用户手动留下的停机标记与调试开关不应跨卸载保留
 rm -f "$MODDIR/wifi_events.disabled" "$MODDIR/debug" "$MODDIR/FreePPS.log" 2>/dev/null
