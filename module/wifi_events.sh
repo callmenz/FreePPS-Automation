@@ -787,9 +787,13 @@ next_time_target_secs() {
 }
 
 # 睡到下一个时间任务；有任务时最长 30 分钟复核一次配置，无任务时每小时复核。
-# SIGUSR1 会打断 wait，立即重算。
+# SIGUSR1 会结束当前 sleep，让 wait 返回后立即重算。
 time_loop() {
-    trap ':' USR1
+    sleep_pid=""
+    on_time_usr1() {
+        [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
+    }
+    trap 'on_time_usr1' USR1
     trap 'if [ -n "${sleep_pid:-}" ]; then kill "$sleep_pid" 2>/dev/null; fi; exit 0' TERM INT HUP
     # POSIX 的 $$ 在子 shell 中仍是主 shell PID；用 exec 让子进程回报真实 PPID。
     # 某些环境（如 MSYS 的 sh 包装器）exec 可能多一层 fork，需校验 PPID 后采用。
@@ -836,6 +840,7 @@ time_loop() {
         wait "$sleep_pid" 2>/dev/null
         kill "$sleep_pid" 2>/dev/null
         wait "$sleep_pid" 2>/dev/null
+        sleep_pid=""
     done
 }
 
