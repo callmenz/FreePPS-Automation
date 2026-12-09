@@ -127,6 +127,18 @@ notify_time_loop() {
         [ "$ppid" = "$main_pid" ] || return 0
     fi
     kill -USR1 "$pid" 2>/dev/null || true
+    # 直接结束时间循环当前 sleep，确保 wait 返回后立即重算；只操作本模块时间循环的子进程。
+    sleep_pid=$(cat "$MODDIR/.time_loop.sleep.pid" 2>/dev/null | tr -cd '0-9')
+    [ -n "$sleep_pid" ] || return 0
+    [ "$sleep_pid" = "$pid" ] && return 0
+    if [ -r "/proc/$sleep_pid/stat" ]; then
+        ppid=$(sed 's/.*) //' "/proc/$sleep_pid/stat" 2>/dev/null | cut -d' ' -f2)
+        [ "$ppid" = "$pid" ] || return 0
+    fi
+    first=$(tr '\0' '\n' 2>/dev/null < "/proc/$sleep_pid/cmdline" | sed -n '1p')
+    case "$first" in
+        sleep|*/sleep) kill "$sleep_pid" 2>/dev/null || true ;;
+    esac
 }
 
 # 手动保护是否生效（auto 动作在锁内复查，避免检查与写入之间的竞态）

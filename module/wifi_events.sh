@@ -837,9 +837,12 @@ time_loop() {
 
         sleep "$secs" &
         sleep_pid=$!
+        printf '%s\n' "$sleep_pid" > "$MODDIR/.time_loop.sleep.pid" 2>/dev/null
+        chmod 600 "$MODDIR/.time_loop.sleep.pid" 2>/dev/null
         wait "$sleep_pid" 2>/dev/null
         kill "$sleep_pid" 2>/dev/null
         wait "$sleep_pid" 2>/dev/null
+        rm -f "$MODDIR/.time_loop.sleep.pid" 2>/dev/null
         sleep_pid=""
     done
 }
