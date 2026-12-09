@@ -445,6 +445,9 @@ cmd_apply_all() {
 
     chmod 600 "$DATA_DIR/task_config" "$DATA_DIR/place_config" "$DATA_DIR/settings_config" 2>/dev/null
     write_config_version
+    # 记录配置变更时间：时间循环据此在短窗口内兜底重算，避免 SIGUSR1 丢失后错过临近任务
+    date +%s > "$DATA_DIR/.config_changed_at" 2>/dev/null
+    chmod 600 "$DATA_DIR/.config_changed_at" 2>/dev/null
 
     # 通知时间调度立即重算
     notify_time_loop

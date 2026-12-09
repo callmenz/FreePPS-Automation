@@ -821,6 +821,16 @@ time_loop() {
         fi
         [ "$secs" -lt 1 ] && secs=1
 
+        # 配置写入后的 20 秒兜底窗口：每 10 秒醒一次检查，避免 SIGUSR1 丢失导致临近任务错过。
+        # 平时仍按目标时间睡眠，不增加长期轮询。
+        changed=$(cat "$DATA_DIR/.config_changed_at" 2>/dev/null | tr -cd '0-9')
+        if [ -n "$changed" ]; then
+            now_ts=$(date +%s)
+            if [ "$now_ts" -ge "$changed" ] && [ "$((now_ts - changed))" -le 20 ]; then
+                secs=10
+            fi
+        fi
+
         sleep "$secs" &
         sleep_pid=$!
         wait "$sleep_pid" 2>/dev/null
